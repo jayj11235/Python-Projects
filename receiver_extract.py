@@ -16,6 +16,8 @@ ITEM_REGION = (125, 600, 315, 648)
 ITEM_BARCODE_REGION = (110, 560, 330, 648)
 ITEM_PREVIEW = (25, 565, 330, 650)
 PO_PREVIEW = (288, 432, 612, 792)
+PO_BARCODE_REGION = (342, 720, 540, 792)
+PO_BARCODE_NOTE = "Purchase Order read from the lower-right barcode"
 
 REPORT_START = """<!doctype html>
 <html lang="en"><meta charset="utf-8">
@@ -110,11 +112,12 @@ def purchase_order_on_header_row(document):
     return next(iter(candidates)) if len(candidates) == 1 else ""
 
 
-def item_from_page(document, index, text):
+def read_barcodes(document, index, region):
+    from PIL import ImageOps
     import zxingcpp
 
-    printed = find_item(text)
-    image = render_region(document, index, ITEM_BARCODE_REGION, scale=4)
+    image = render_region(document, index, region, scale=4)
+    image = ImageOps.expand(image, border=16, fill=255)
     formats = zxingcpp.BarcodeFormat.AllLinear
     decoded = {code.text for code in zxingcpp.read_barcodes(image, formats=formats)}
     if not decoded:
@@ -123,6 +126,12 @@ def item_from_page(document, index, text):
             decoded.update(code.text for code in zxingcpp.read_barcodes(
                 contrast, formats=formats, binarizer=zxingcpp.Binarizer.FixedThreshold,
             ))
+    return decoded
+
+
+def item_from_page(document, index, text):
+    printed = find_item(text)
+    decoded = read_barcodes(document, index, ITEM_BARCODE_REGION)
     if len(decoded) > 1 or (decoded and printed and printed not in decoded):
         return "", "Item text and barcode disagree, or multiple barcodes were found"
     if decoded:
@@ -139,6 +148,17 @@ def extract(path):
         values = header_values(header)
         if not values["purchase_order"]:
             values["purchase_order"] = purchase_order_on_header_row(document)
+        if not values["purchase_order"]:
+            codes = read_barcodes(document, 0, PO_BARCODE_REGION)
+            if len(codes) == 1:
+                value = next(iter(codes))
+                if IDENTIFIER.fullmatch(value):
+                    values["purchase_order"] = value
+                    notes.append(PO_BARCODE_NOTE)
+                else:
+                    notes.append("Lower-right PO barcode is not a plain identifier")
+            elif codes:
+                notes.append("Multiple barcodes found in the lower-right PO area")
         values["item_number"], conflict = item_from_page(document, 0, item)
         if not page_one_text:
             notes.append("Page 1 has no searchable text")
@@ -210,6 +230,8 @@ def write_review_card(report, path, values, notes, issue):
             if not values.get("purchase_order"):
                 report.write(scan_clip(document, 0, PO_PREVIEW, "Page 1 lower-right PO area",
                                        grid=po_measurement_grid()))
+            elif PO_BARCODE_NOTE in notes:
+                report.write(scan_clip(document, 0, PO_BARCODE_REGION, "Purchase Order barcode"))
             if len(document) > 1:
                 if not values.get("item_number") or any("page 2" in note.lower() for note in notes):
                     report.write(scan_clip(document, 1, ITEM_PREVIEW, "Page 2 item number area"))
