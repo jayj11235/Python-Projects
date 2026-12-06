@@ -30,7 +30,7 @@ canvas { display: block; width: 100%; background: white; cursor: crosshair; touc
 <canvas id="page" data-width="__WIDTH__" data-height="__HEIGHT__" aria-label="Page 1, draw field boxes here"></canvas>
 <aside>
 <label>Field or barcode <input id="name" list="fields" placeholder="Choose or type a label"></label>
-<datalist id="fields"><option>Work Order</option><option>ID</option><option>Item Number</option><option>Release Date</option></datalist>
+<datalist id="fields"><option>Work Order</option><option>ID</option><option>Item Number</option><option>Release Date</option><option>Packslip</option><option>Cust. PO</option><option>Order</option></datalist>
 <p>Distances are in inches from the left and top page edges.</p>
 <label>Measurements <textarea id="result" rows="10" readonly></textarea></label>
 <button id="copy" type="button">Copy measurements</button>

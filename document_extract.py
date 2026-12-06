@@ -113,6 +113,7 @@ COPY_SCRIPT_HASH = base64.b64encode(sha256(COPY_SCRIPT.encode("utf-8")).digest()
 REPORT_START = """<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="scanning-batch-folder" content="__BATCH_FOLDER__">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-__COPY_HASH__'">
 <title>__REPORT_TITLE__</title>
 <style>
@@ -148,6 +149,16 @@ FIELD_LABELS = {
     "purchase_order": "Purchase Order",
     "receipt_date": "Receipt Date",
     "receiver": "Receiver Number",
+}
+SHIPPER_FIELDS = {
+    "packslip_number": "Packslip Number",
+    "customer_po": "Customer PO",
+    "order_number": "Order Number",
+}
+SHIPPER_LABELS = {
+    "packslip_number": r"Pack[ 	]*slip(?:[ 	]+(?:Number|No\.?|#))?",
+    "customer_po": r"Cust(?:omer)?\.?[ 	]+P\.?O\.?",
+    "order_number": r"Order(?:[ 	]+(?:Number|No\.?|#))?",
 }
 ROUTER_FIELDS = {
     "work_order": "Work Order",
@@ -358,6 +369,21 @@ def extract_router(path):
     return values, notes
 
 
+def extract_shipper(path):
+    with pdfium.PdfDocument(path) as document:
+        (text,), has_text = read_regions(document, 0, ((0, 0, 612, 792),))
+    values = {}
+    lines = "\n".join(text.splitlines())
+    for field, label in SHIPPER_LABELS.items():
+        matches = set(re.findall(
+            rf"^[ 	]*(?>{label})(?:[ 	]*:[ 	]*|[ 	]+)([A-Za-z0-9][A-Za-z0-9._/-]*)[ 	]*$",
+            lines, flags=re.IGNORECASE | re.MULTILINE,
+        ))
+        values[field] = next(iter(matches)) if len(matches) == 1 else ""
+    notes = [] if has_text else ["Page 1 has no searchable text. Enter the values from the preview."]
+    return values, notes
+
+
 def render_region(document, index, region, scale):
     with closing(document[index]) as page:
         with closing(page.render(scale=scale)) as bitmap:
@@ -422,6 +448,8 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
             if document_type == "routers-travelers":
                 for box, label in ROUTER_PREVIEWS:
                     report.write(scan_clip(document, 0, letter_points(box), label))
+            elif document_type == "shipper-worksheets":
+                report.write(scan_clip(document, 0, (0, 0, 612, 792), "Page 1 worksheet"))
             else:
                 report.write(scan_clip(document, 0, HEADER_REGION, "Page 1 header"))
                 report.write(scan_clip(document, 0, ITEM_PREVIEW, "Page 1 item number area"))
@@ -438,17 +466,28 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
     report.write("</div></details>\n")
 
 
+def batch_fingerprint(folder, paths, document_type):
+    fingerprint = sha256(str(folder.resolve()).encode("utf-8"))
+    if document_type != "receivers":
+        fingerprint.update(b"\0" + document_type.encode("ascii"))
+    for path in paths:
+        info = path.stat()
+        fingerprint.update(f"\0{path.name}\0{info.st_size}\0{info.st_mtime_ns}".encode("utf-8"))
+    return fingerprint.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_folder", type=Path)
     parser.add_argument("output_html", type=Path)
-    parser.add_argument("--document-type", choices=("receivers", "routers-travelers"),
+    parser.add_argument("--document-type", choices=("receivers", "routers-travelers", "shipper-worksheets"),
                         default="receivers")
     args = parser.parse_args()
-    is_router = args.document_type == "routers-travelers"
-    fields = ROUTER_FIELDS if is_router else FIELD_LABELS
-    read_record = extract_router if is_router else extract
-    title = "Routers–Travelers verification" if is_router else "Receiver verification"
+    fields, read_record, title = {
+        "receivers": (FIELD_LABELS, extract, "Receiver verification"),
+        "routers-travelers": (ROUTER_FIELDS, extract_router, "Routers–Travelers verification"),
+        "shipper-worksheets": (SHIPPER_FIELDS, extract_shipper, "Shipper-Worksheets verification"),
+    }[args.document_type]
     if not args.input_folder.is_dir():
         parser.error("The input folder does not exist.")
     if args.output_html.suffix.lower() != ".html" or args.output_html.exists():
@@ -462,20 +501,16 @@ def main():
                    if path.is_file() and path.suffix.lower() == ".pdf")
     if not paths:
         parser.error("The input folder contains no PDFs.")
-    fingerprint = sha256(str(args.input_folder.resolve()).encode("utf-8"))
-    if is_router:
-        fingerprint.update(b"\0routers-travelers")
-    for path in paths:
-        info = path.stat()
-        fingerprint.update(f"\0{path.name}\0{info.st_size}\0{info.st_mtime_ns}".encode("utf-8"))
+    fingerprint = batch_fingerprint(args.input_folder, paths, args.document_type)
     complete = 0
     with args.output_html.open("x", encoding="utf-8") as report:
         report.write(REPORT_START.replace("__COPY_HASH__", COPY_SCRIPT_HASH)
-                     .replace("__REPORT_TITLE__", title))
+                     .replace("__REPORT_TITLE__", title)
+                     .replace("__BATCH_FOLDER__", escape(str(args.input_folder.resolve()))))
         report.write(f"<p>{len(paths):,} PDFs in this report.</p>")
         save_name = escape(args.output_html.stem + "_review.json")
         report.write(f'<section id="review-controls" class="review-controls" '
-                     f'data-batch="{fingerprint.hexdigest()}" data-save-name="{save_name}">'
+                     f'data-batch="{fingerprint}" data-save-name="{save_name}">'
                      '<button type="button" id="save-review">Save review</button> '
                      '<label>Load saved review <input type="file" id="load-review" accept=".json"></label>'
                      '<p id="review-status" role="status">Save before closing to keep corrections and readiness marks.</p>'
