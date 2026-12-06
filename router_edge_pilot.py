@@ -5,6 +5,7 @@ import json
 from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+EDGE_DEBUG_ENDPOINT = "http://127.0.0.1:9222"
 PORTAL_HOST = "dm.tcc.etn.com"
 CHECK_IN_URL = f"https://{PORTAL_HOST}/urm/idcplg?" + urlencode({
     "IdcService": "CHECKIN_NEW_FORM",
@@ -122,7 +123,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("review_file", type=Path)
     parser.add_argument("--pdf-folder", type=Path, help="Select the matching PDF from this batch folder")
+    attach_mode = parser.add_mutually_exclusive_group()
+    attach_mode.add_argument("--attach", action="store_true",
+                        help="Use a signed-in Edge window with local debugging enabled on port 9222")
+    attach_mode.add_argument("--attach-work-profile", action="store_true",
+                             help="Use the default Edge profile enabled through edge://inspect")
     args = parser.parse_args()
+    attach_existing = args.attach or args.attach_work_profile
     try:
         records = ready_records(args.review_file)
     except (OSError, ValueError) as error:
@@ -149,19 +156,35 @@ def main():
     try:
         from playwright.sync_api import Error, expect, sync_playwright
     except ImportError:
-        parser.error("Install Playwright with: py -m pip install playwright")
+        parser.error("Install Playwright with: python -m pip install playwright")
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="msedge", headless=False)
-            context = browser.new_context(no_viewport=True)
+            if attach_existing:
+                try:
+                    endpoint = "msedge" if args.attach_work_profile else EDGE_DEBUG_ENDPOINT
+                    if args.attach_work_profile:
+                        print("If Edge asks whether to allow the debugging connection, approve it in Edge.")
+                    browser = playwright.chromium.connect_over_cdp(endpoint, timeout=30000)
+                except Error:
+                    if args.attach_work_profile:
+                        parser.exit(1, "Could not connect to the default Edge profile. Check edge://inspect, "
+                                       "your Playwright version, and workplace policy.\n")
+                    parser.exit(1, "Could not connect to local Edge on port 9222. "
+                                   "Check that Edge was started with local debugging and IT policy allows it.\n")
+                if len(browser.contexts) != 1:
+                    parser.exit(1, "Could not identify one Edge browser context. Use one work profile for this pilot.\n")
+                context = browser.contexts[0]
+            else:
+                browser = playwright.chromium.launch(channel="msedge", headless=False)
+                context = browser.new_context(no_viewport=True)
+                page = context.new_page()
+                try:
+                    page.goto(CHECK_IN_URL, wait_until="domcontentloaded", timeout=20000)
+                except Error:
+                    print("Navigate to New Check-in in the Edge window if it did not open.")
             context.set_default_timeout(10000)
-            page = context.new_page()
-            try:
-                page.goto(CHECK_IN_URL, wait_until="domcontentloaded", timeout=20000)
-            except Error:
-                print("Navigate to New Check-in in the Edge window if it did not open.")
-            input("Sign in if prompted, open the blank New Check-in form, then press Enter here. ")
+            input("Open one blank New Check-in form in Edge, then press Enter here. ")
             try:
                 target, frame = locate_form(context)
                 target.bring_to_front()
@@ -174,7 +197,10 @@ def main():
             else:
                 file_status = "PDF selected." if pdf is not None else "Choose the matching PDF manually."
                 print(f"Filled the form for {name!r}. {file_status} Verify the form and Check In manually.")
-            input("Leave this prompt open while reviewing the form. Press Enter to close the pilot window. ")
+            if attach_existing:
+                print("The pilot has disconnected. Your Edge window stays open.")
+            else:
+                input("Leave this prompt open while reviewing the form. Press Enter to close the pilot window. ")
     except Error:
         parser.exit(1, "Playwright could not open or control Edge. Check that Edge is installed and available for automation.\n")
 
