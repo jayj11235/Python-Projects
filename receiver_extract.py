@@ -5,6 +5,7 @@ import base64
 import re
 import sys
 from contextlib import closing
+from hashlib import sha256
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -19,10 +20,100 @@ PO_PREVIEW = (288, 432, 612, 792)
 PO_BARCODE_REGION = (342, 720, 540, 792)
 PO_BARCODE_NOTE = "Purchase Order read from the lower-right barcode"
 
+COPY_SCRIPT = """const records = [...document.querySelectorAll("details[data-file]")];
+const reviewStatus = document.querySelector("#review-status");
+const batchId = document.querySelector("#review-controls").dataset.batch;
+const fields = record => [...record.querySelectorAll("input[data-field]")];
+function refresh(record) {
+    const inputs = fields(record);
+    for (const input of inputs) input.nextElementSibling.disabled = !input.value.trim();
+    const ready = record.querySelector(".ready");
+    ready.disabled = inputs.some(input => !input.value.trim());
+    if (ready.disabled) ready.checked = false;
+    record.querySelector(".record-status").textContent = ready.checked
+        ? "Ready for entry" : ready.disabled ? "Needs review" : "Values available";
+}
+document.addEventListener("input", event => {
+    const input = event.target;
+    if (!input.matches("input[data-field]")) return;
+    const record = input.closest("details");
+    record.querySelector(".ready").checked = false;
+    refresh(record);
+});
+document.addEventListener("change", event => {
+    if (event.target.matches(".ready")) refresh(event.target.closest("details"));
+});
+document.addEventListener("click", async event => {
+    const button = event.target.closest("button[data-copy]");
+    if (!button || button.disabled) return;
+    const input = button.previousElementSibling;
+    const status = button.closest("details").querySelector(".copy-status");
+    try {
+        await navigator.clipboard.writeText(input.value.trim());
+        status.textContent = button.dataset.copy + " copied.";
+    } catch {
+        input.focus();
+        input.select();
+        let copied = false;
+        try {
+            copied = document.execCommand("copy");
+        } catch {
+            // Keep the value selected for the keyboard shortcut.
+        }
+        status.textContent = copied
+            ? button.dataset.copy + " copied."
+            : "Value selected. Press Ctrl+C (Command+C on Mac) to copy.";
+    }
+});
+document.querySelector("#save-review").onclick = () => {
+    const review = records.map(record => ({
+        file: record.dataset.file,
+        values: Object.fromEntries(fields(record).map(input => [input.dataset.field, input.value.trim()])),
+        ready: record.querySelector(".ready").checked
+    }));
+    const blob = new Blob([JSON.stringify({version: 1, batch: batchId, review}, null, 2)],
+        {type: "application/json"});
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(blob);
+    link.href = url;
+    link.download = document.querySelector("#review-controls").dataset.saveName;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    reviewStatus.textContent = "Review file downloaded. Keep it with this report and load it when you return.";
+};
+document.querySelector("#load-review").onchange = async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+        const saved = JSON.parse(await file.text());
+        if (saved.version !== 1 || saved.batch !== batchId || !Array.isArray(saved.review)) {
+            throw new Error("This review file belongs to a different batch.");
+        }
+        const byFile = new Map(saved.review.map(entry => [entry.file, entry]));
+        for (const record of records) {
+            const entry = byFile.get(record.dataset.file);
+            if (!entry) continue;
+            for (const input of fields(record)) {
+                const value = entry.values?.[input.dataset.field];
+                if (typeof value === "string") input.value = value;
+            }
+            record.querySelector(".ready").checked = entry.ready === true;
+            refresh(record);
+        }
+        reviewStatus.textContent = "Saved review loaded.";
+    } catch (error) {
+        reviewStatus.textContent = "Could not load review: " + error.message;
+    } finally {
+        event.target.value = "";
+    }
+};
+records.forEach(refresh);"""
+COPY_SCRIPT_HASH = base64.b64encode(sha256(COPY_SCRIPT.encode("utf-8")).digest()).decode("ascii")
+
 REPORT_START = """<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-__COPY_HASH__'">
 <title>Receiver verification</title>
 <style>
 body { font: 16px system-ui, sans-serif; margin: 2rem auto; max-width: 64rem; padding: 0 1rem; color: #182433; background: #f6f8fa; }
@@ -30,7 +121,15 @@ details { background: white; border: 1px solid #d9e0e8; border-radius: 8px; marg
 summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(10rem,1fr)); gap: .7rem; }
 dt, figcaption { color: #42536a; font-size: .9rem; }
-dd { margin: .2rem 0; font-weight: 600; }
+dd { margin: .2rem 0; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+dd input { min-width: 0; width: 9rem; max-width: 100%; font: inherit; }
+dd input::placeholder { color: #b42318; opacity: 1; }
+.review-controls { background: white; padding: .8rem; border-radius: .5rem; }
+.ready-label { display: block; margin: .5rem 0; }
+button[data-copy] { font: inherit; font-size: .85rem; padding: .2rem .5rem; cursor: pointer; }
+button[data-copy]:disabled { cursor: default; }
+.copy-status { color: #42536a; font-size: .9rem; margin: 0 0 .5rem; }
+.copy-status:empty { margin: 0; }
 .clips { display: flex; flex-wrap: wrap; gap: 1rem; }
 figure { margin: 0; }
 .measure { position: relative; width: fit-content; max-width: 100%; }
@@ -44,7 +143,13 @@ img { display: block; max-width: 100%; height: auto; border: 1px solid #d9e0e8; 
 <p>Expand a filename to compare the extracted values with the scan.</p>
 """
 
-FIELDS = ("receiver", "receipt_date", "purchase_order", "item_number")
+FIELD_LABELS = {
+    "item_number": "Item Number",
+    "purchase_order": "Purchase Order",
+    "receipt_date": "Receipt Date",
+    "receiver": "Receiver Number",
+}
+FIELDS = tuple(FIELD_LABELS)
 LABELS = {
     "receiver": r"Receiver",
     "receipt_date": r"Receipt\s+Date",
@@ -213,16 +318,26 @@ def po_measurement_grid():
 
 def write_review_card(report, path, values, notes, issue):
     status = "Needs review" if issue else "Extracted"
-    report.write(f"<details><summary>{escape(path.name)} · {status}</summary>")
+    filename = escape(path.name)
+    report.write(f'<details data-file="{filename}"><summary>{filename} · '
+                 f'<span class="record-status">{status}</span></summary>')
     if issue:
         report.write(f"<p>{escape(issue)}</p>")
     elif notes:
         report.write(f"<p>{escape('. '.join(notes))}</p>")
-    labels = ("Receiver Number", "Receipt Date", "Purchase Order", "Item Number")
     report.write("<dl>")
-    for field, label in zip(FIELDS, labels):
-        report.write(f"<div><dt>{label}</dt><dd>{escape(values.get(field) or 'Missing')}</dd></div>")
-    report.write('</dl><div class="clips">')
+    for field, label in FIELD_LABELS.items():
+        value = values.get(field)
+        disabled = " disabled" if not value else ""
+        report.write(
+            f'<div><dt>{label}</dt><dd>'
+            f'<input type="text" autocomplete="off" aria-label="{label}" data-field="{field}" '
+            f'value="{escape(value or "")}" placeholder="Missing">'
+            f'<button type="button" data-copy="{label}" aria-label="Copy {label}"{disabled}>'
+            'Copy</button></dd></div>'
+        )
+    report.write('</dl><label class="ready-label"><input type="checkbox" class="ready"> '
+                 'Ready for entry</label><p class="copy-status" role="status"></p><div class="clips">')
     try:
         with pdfium.PdfDocument(path) as document:
             report.write(scan_clip(document, 0, HEADER_REGION, "Page 1 header"))
@@ -258,10 +373,21 @@ def main():
                    if path.is_file() and path.suffix.lower() == ".pdf")
     if not paths:
         parser.error("The input folder contains no PDFs.")
+    fingerprint = sha256(str(args.input_folder.resolve()).encode("utf-8"))
+    for path in paths:
+        info = path.stat()
+        fingerprint.update(f"\0{path.name}\0{info.st_size}\0{info.st_mtime_ns}".encode("utf-8"))
     complete = 0
     with args.output_html.open("x", encoding="utf-8") as report:
-        report.write(REPORT_START)
+        report.write(REPORT_START.replace("__COPY_HASH__", COPY_SCRIPT_HASH))
         report.write(f"<p>{len(paths):,} PDFs in this report.</p>")
+        save_name = escape(args.output_html.stem + "_review.json")
+        report.write(f'<section id="review-controls" class="review-controls" '
+                     f'data-batch="{fingerprint.hexdigest()}" data-save-name="{save_name}">'
+                     '<button type="button" id="save-review">Save review</button> '
+                     '<label>Load saved review <input type="file" id="load-review" accept=".json"></label>'
+                     '<p id="review-status" role="status">Save before closing to keep corrections and readiness marks.</p>'
+                     '</section>')
         for path in paths:
             values = {}
             notes = []
@@ -277,7 +403,7 @@ def main():
             if not issue:
                 complete += 1
             write_review_card(report, path, values, notes, issue)
-        report.write("</main></html>")
+        report.write(f"</main><script>{COPY_SCRIPT}</script></html>")
     print(f"{complete} complete, {len(paths) - complete} to review.", file=sys.stderr)
 
 
