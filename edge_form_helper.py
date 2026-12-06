@@ -2,10 +2,11 @@
 
 import argparse
 import json
+import re
 from tempfile import NamedTemporaryFile
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 EDGE_DEBUG_ENDPOINT = "http://127.0.0.1:9222"
 PORTAL_HOST = "dm.tcc.etn.com"
@@ -38,6 +39,8 @@ PROFILES = {
 }
 TYPE_SELECTOR = 'select[name="xRM_RecordType"]:visible'
 SUBTYPE_SELECTOR = 'select[name="xMemo1"]:visible'
+PRIMARY_FILE_SELECTOR = 'input[type="file"][name="primaryFile"]:visible'
+CHECK_IN_BUTTON = re.compile(r"^check[ -]+in$", re.IGNORECASE)
 
 
 def report_batch_folder(report):
@@ -84,24 +87,48 @@ def ready_records(path):
     return ready
 
 
-def on_check_in(url):
+def on_portal(url):
     parts = urlsplit(url)
-    return (
-        parts.scheme == "https" and parts.netloc.lower() == PORTAL_HOST
-        and parts.path == "/urm/idcplg"
-        and parse_qs(parts.query).get("IdcService") == ["CHECKIN_NEW_FORM"]
-    )
+    return (parts.scheme == "https" and parts.netloc.lower() == PORTAL_HOST
+            and parts.path.lower().startswith("/urm/"))
+
+
+def check_in_form(frame):
+    if not on_portal(frame.url):
+        return None
+    form = (frame.locator("form:visible")
+            .filter(has=frame.locator(TYPE_SELECTOR))
+            .filter(has=frame.locator(SUBTYPE_SELECTOR))
+            .filter(has=frame.locator(PRIMARY_FILE_SELECTOR))
+            .filter(has=frame.get_by_role("button", name=CHECK_IN_BUTTON)))
+    if form.count() != 1:
+        return None
+    if any(frame.locator(selector).count() != 1
+           for selector in (TYPE_SELECTOR, SUBTYPE_SELECTOR, PRIMARY_FILE_SELECTOR)):
+        return None
+    return form
 
 
 def locate_form(context):
-    candidates = []
+    recognized = []
     for page in context.pages:
         for frame in page.frames:
-            if on_check_in(frame.url) and frame.locator(TYPE_SELECTOR).count() == 1:
-                candidates.append((page, frame))
-    if len(candidates) != 1:
-        raise ValueError("Open exactly one blank New Check-in form in the connected Edge window.")
-    return candidates[0]
+            if check_in_form(frame) is not None:
+                recognized.append((page, frame))
+    if not recognized:
+        raise ValueError("No Check In form found in this connected Edge session. "
+                         "Open New Check-in from the portal menu in this work profile.")
+    available = [
+        (page, frame) for page, frame in recognized
+        if frame.locator(PRIMARY_FILE_SELECTOR).evaluate("input => input.files.length") == 0
+    ]
+    if not available:
+        raise ValueError("The Check In form already has a selection in Primary File. "
+                         "Open a fresh New Check-in form.")
+    if len(available) > 1:
+        raise ValueError(f"Found {len(available)} Check In forms with no file selected. "
+                         "Close the extra check-in tabs or windows and retry.")
+    return available[0]
 
 
 def fill_form(frame, values, expect, profile=PROFILES["routers-travelers"]):
@@ -147,9 +174,9 @@ def matching_pdf(folder, filename):
 
 
 def select_pdf(frame, path):
-    if not on_check_in(frame.url):
+    if check_in_form(frame) is None:
         raise ValueError("Return to New Check-in before selecting the PDF.")
-    control = frame.locator('input[type="file"][name="primaryFile"]:visible')
+    control = frame.locator(PRIMARY_FILE_SELECTOR)
     control.wait_for(state="visible")
     if control.evaluate("input => input.files.length"):
         raise ValueError("Primary File already has a selection. Clear it or use a blank form.")
@@ -390,7 +417,7 @@ def run_review_tab(context, report_path, pdf_folder, expect, playwright_error, d
         try:
             pdf = matching_pdf(pdf_folder, filename)
             portal, frame = locate_form(context)
-            file_input = frame.locator('input[type="file"][name="primaryFile"]:visible')
+            file_input = frame.locator(PRIMARY_FILE_SELECTOR)
             file_input.wait_for(state="visible")
             if file_input.evaluate("input => input.files.length"):
                 raise ValueError("Primary File already has a selection. Open a fresh check-in form.")
