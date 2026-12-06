@@ -6,6 +6,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 DOCUMENT_TYPES = ("receivers", "routers-travelers", "call-sheets", "shipper-worksheets")
+EXTRACTABLE = {"receivers", "routers-travelers"}
 
 
 def ask_path(prompt):
@@ -38,7 +39,7 @@ def main():
         if choice not in ("1", "2", "3", "4"):
             continue
         document_type = DOCUMENT_TYPES[int(choice) - 1]
-        if document_type == "receivers":
+        if document_type in EXTRACTABLE:
             print("  1. Extract a batch\n  2. Measure a sample PDF\n  0. Back")
         else:
             print("This layout still needs field measurements.")
@@ -56,7 +57,7 @@ def main():
             target = output_path(output, f"{document_type}_{sample.stem}_measurements")
             if run("measure_pdf.py", sample, target):
                 print(f"Open in Edge: {target}")
-        elif action == "1" and document_type == "receivers":
+        elif action == "1" and document_type in EXTRACTABLE:
             folder = ask_path("Input PDF folder: ")
             output = ask_path("Output folder: ")
             if not folder.is_dir() or not output.is_dir():
@@ -64,7 +65,7 @@ def main():
                 continue
             folder = folder.resolve()
             target = output_path(output, f"{folder.parent.name}_{folder.name}")
-            if run("receiver_extract.py", folder, target):
+            if run("document_extract.py", folder, target, "--document-type", document_type):
                 print(f"Open in Edge: {target}")
 
 
