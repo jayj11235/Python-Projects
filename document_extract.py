@@ -27,21 +27,13 @@ const fields = record => [...record.querySelectorAll("input[data-field]")];
 function refresh(record) {
     const inputs = fields(record);
     for (const input of inputs) input.nextElementSibling.disabled = !input.value.trim();
-    const ready = record.querySelector(".ready");
-    ready.disabled = inputs.some(input => !input.value.trim());
-    if (ready.disabled) ready.checked = false;
-    record.querySelector(".record-status").textContent = ready.checked
-        ? "Ready for entry" : ready.disabled ? "Needs review" : "Values available";
+    if (!record.dataset.formFilled) {
+        record.querySelector(".record-status").textContent = inputs.some(input => !input.value.trim())
+            ? "Needs review" : "Values available";
+    }
 }
 document.addEventListener("input", event => {
-    const input = event.target;
-    if (!input.matches("input[data-field]")) return;
-    const record = input.closest("details");
-    record.querySelector(".ready").checked = false;
-    refresh(record);
-});
-document.addEventListener("change", event => {
-    if (event.target.matches(".ready")) refresh(event.target.closest("details"));
+    if (event.target.matches("input[data-field]")) refresh(event.target.closest("details"));
 });
 document.addEventListener("click", async event => {
     const button = event.target.closest("button[data-copy]");
@@ -69,7 +61,7 @@ document.querySelector("#save-review").onclick = () => {
     const review = records.map(record => ({
         file: record.dataset.file,
         values: Object.fromEntries(fields(record).map(input => [input.dataset.field, input.value.trim()])),
-        ready: record.querySelector(".ready").checked
+        ready: fields(record).every(input => input.value.trim())
     }));
     const blob = new Blob([JSON.stringify({version: 1, batch: batchId, review}, null, 2)],
         {type: "application/json"});
@@ -97,7 +89,6 @@ document.querySelector("#load-review").onchange = async event => {
                 const value = entry.values?.[input.dataset.field];
                 if (typeof value === "string") input.value = value;
             }
-            record.querySelector(".ready").checked = entry.ready === true;
             refresh(record);
         }
         reviewStatus.textContent = "Saved review loaded.";
@@ -126,7 +117,6 @@ dd { margin: .2rem 0; font-weight: 600; display: flex; flex-wrap: wrap; align-it
 dd input { min-width: 0; width: 9rem; max-width: 100%; font: inherit; }
 dd input::placeholder { color: #b42318; opacity: 1; }
 .review-controls { background: white; padding: .8rem; border-radius: .5rem; }
-.ready-label { display: block; margin: .5rem 0; }
 button[data-copy] { font: inherit; font-size: .85rem; padding: .2rem .5rem; cursor: pointer; }
 button[data-copy]:disabled { cursor: default; }
 .copy-status { color: #42536a; font-size: .9rem; margin: 0 0 .5rem; }
@@ -444,8 +434,7 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
             f'<button type="button" data-copy="{label}" aria-label="Copy {label}"{disabled}>'
             'Copy</button></dd></div>'
         )
-    report.write('</dl><label class="ready-label"><input type="checkbox" class="ready"> '
-                 'Ready for entry</label><p class="copy-status" role="status"></p><div class="clips">')
+    report.write('</dl><p class="copy-status" role="status"></p><div class="clips">')
     try:
         with pdfium.PdfDocument(path) as document:
             if document_type == "routers-travelers":

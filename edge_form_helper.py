@@ -207,7 +207,8 @@ REVIEW_CONTROLS = """({saved, savePath}) => {
         const name = record.dataset.file;
         const inputs = [...record.querySelectorAll("input[data-field]")];
         const status = record.querySelector(".copy-status");
-        record.querySelector(".ready").closest("label").hidden = true;
+        const oldCheckbox = record.querySelector(".ready");
+        if (oldCheckbox) oldCheckbox.closest("label").hidden = true;
         for (const input of inputs) {
             if (typeof saved[name]?.[input.dataset.field] === "string") {
                 input.value = saved[name][input.dataset.field];
@@ -237,6 +238,7 @@ REVIEW_CONTROLS = """({saved, savePath}) => {
                 status.textContent = response.message;
                 if (response.filled) {
                     row.filled = true;
+                    record.dataset.formFilled = "true";
                     button.textContent = "Form filled";
                     record.querySelector(".record-status").textContent = "Form filled";
                     for (const input of inputs) input.readOnly = true;
