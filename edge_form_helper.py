@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from tempfile import NamedTemporaryFile
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -158,44 +159,155 @@ def select_pdf(frame, path):
         raise ValueError("The Primary File selection could not be verified.")
 
 
-REVIEW_CONTROLS = """() => {
-    let filling = false;
-    const banner = document.createElement("p");
-    banner.textContent = "Edge connected. Open a blank New Check-in form before filling each record.";
-    document.querySelector("#review-controls").before(banner);
+REVIEW_CONTROLS = """({saved, savePath}) => {
+    let busy = false;
+    let connected = true;
+    let checking = false;
+    const panel = document.querySelector("#review-controls");
+    const reviewStatus = document.querySelector("#review-status");
+    const save = document.querySelector("#save-review");
+    const load = document.querySelector("#load-review");
+    load.closest("label").hidden = true;
+    const rows = new Map();
+    let banner = document.querySelector("#edge-connection");
+    if (!banner) {
+        banner = document.createElement("p");
+        banner.id = "edge-connection";
+        banner.setAttribute("role", "status");
+        panel.before(banner);
+    }
+    const showConnection = () => {
+        banner.style.cssText = "padding:1rem;font-weight:700;border-left:5px solid currentColor";
+        banner.style.background = connected ? "#d9f4e5" : "#fff1c6";
+        banner.style.color = connected ? "#145737" : "#623700";
+        banner.textContent = connected
+            ? "Edge connected · Save review, then use Ready for entry"
+            : "Review only · Edge not connected. Reopen this report from the scanning menu.";
+    };
+    function valuesFor(row) {
+        return Object.fromEntries(row.inputs.map(input => [input.dataset.field, input.value.trim()]));
+    }
+    function refreshButtons() {
+        save.disabled = busy || !connected;
+        for (const [name, row] of rows) {
+            const entries = Object.entries(valuesFor(row));
+            const ready = entries.every(([field, value]) => value && saved[name]?.[field] === value);
+            row.button.disabled = busy || !connected || row.filled || !ready;
+            if (!row.filled && connected && !busy) {
+                row.button.title = ready ? "Fill the portal form" : "Complete the fields and click Save review first";
+            }
+        }
+    }
+    function disconnect() {
+        connected = false;
+        showConnection();
+        refreshButtons();
+    }
     for (const record of document.querySelectorAll("details[data-file]")) {
-        const ready = record.querySelector(".ready");
+        const name = record.dataset.file;
+        const inputs = [...record.querySelectorAll("input[data-field]")];
         const status = record.querySelector(".copy-status");
+        record.querySelector(".ready").closest("label").hidden = true;
+        for (const input of inputs) {
+            if (typeof saved[name]?.[input.dataset.field] === "string") {
+                input.value = saved[name][input.dataset.field];
+                input.dispatchEvent(new Event("input", {bubbles: true}));
+            }
+        }
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = "Fill in Edge";
-        button.style.margin = "0 0 0.5rem";
+        button.textContent = "Ready for entry";
+        button.style.marginBottom = "0.5rem";
         status.before(button);
+        const row = {button, inputs, filled: false};
+        rows.set(name, row);
+        for (const input of inputs) {
+            input.addEventListener("input", () => {
+                reviewStatus.textContent = "Unsaved edits. Click Save review before filling.";
+                refreshButtons();
+            });
+        }
         button.addEventListener("click", async () => {
-            if (filling) return;
-            if (!ready.checked) {
-                status.textContent = "Verify the values and mark Ready for entry first.";
-                return;
-            }
-            const values = Object.fromEntries(
-                [...record.querySelectorAll("input[data-field]")]
-                    .map(input => [input.dataset.field, input.value.trim()])
-            );
-            filling = true;
-            button.disabled = true;
+            if (button.disabled) return;
+            busy = true;
+            refreshButtons();
             status.textContent = "Filling the portal form…";
             try {
-                const response = await window.fillReviewedRouter(record.dataset.file, values);
+                const response = await window.reviewEdgeAction("fill", {name, values: valuesFor(row)});
                 status.textContent = response.message;
+                if (response.filled) {
+                    row.filled = true;
+                    button.textContent = "Form filled";
+                    record.querySelector(".record-status").textContent = "Form filled";
+                    for (const input of inputs) input.readOnly = true;
+                }
             } catch {
-                status.textContent = "The Edge helper disconnected. Start it again to resume.";
+                disconnect();
+                status.textContent = "Connection lost. Check the portal form before retrying.";
             } finally {
-                button.disabled = false;
-                filling = false;
+                busy = false;
+                refreshButtons();
             }
         });
     }
+    save.onclick = async () => {
+        busy = true;
+        refreshButtons();
+        try {
+            const snapshot = Object.fromEntries([...rows].map(([name, row]) => [name, valuesFor(row)]));
+            const response = await window.reviewEdgeAction("save", snapshot);
+            if (response.saved) saved = snapshot;
+            reviewStatus.textContent = response.message;
+        } catch {
+            disconnect();
+            reviewStatus.textContent = "Could not save. Keep this tab open to retain your edits.";
+        } finally {
+            busy = false;
+            refreshButtons();
+        }
+    };
+    reviewStatus.textContent = Object.keys(saved).length
+        ? "Saved review loaded from " + savePath
+        : "Click Save review to save your values beside this report before filling.";
+    showConnection();
+    refreshButtons();
+    const timer = setInterval(async () => {
+        if (!connected) { clearInterval(timer); return; }
+        if (busy || checking) return;
+        checking = true;
+        let timeout;
+        try {
+            const reply = await Promise.race([
+                window.reviewEdgeAction("ping", null),
+                new Promise(resolve => { timeout = setTimeout(() => resolve(null), 4000); })
+            ]);
+            if (!reply?.connected) disconnect();
+        } catch {
+            disconnect();
+        } finally {
+            clearTimeout(timeout);
+            checking = false;
+        }
+    }, 3000);
 }"""
+
+
+def write_saved_review(path, batch, values):
+    payload = {
+        "version": 1, "batch": batch,
+        "review": [{"file": name, "values": record, "ready": False}
+                   for name, record in values.items()],
+    }
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                prefix=".scanning-review-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def run_review_tab(context, report_path, pdf_folder, expect, playwright_error, document_type="routers-travelers"):
@@ -224,15 +336,55 @@ def run_review_tab(context, report_path, pdf_folder, expect, playwright_error, d
         "records => records.map(record => record.dataset.file)"
     ))
 
-    def fill_reviewed(source, filename, values):
+    save_path = report_path.resolve().with_name(report_path.stem + "_review.json")
+
+    def valid_values(values):
+        return (isinstance(values, dict) and set(values) == set(fields)
+                and all(isinstance(value, str) for value in values.values()))
+
+    saved = {}
+    if save_path.exists():
+        try:
+            review = json.loads(save_path.read_text(encoding="utf-8-sig"))
+            if (review["version"] != 1 or review["batch"] != expected_batch
+                    or not isinstance(review["review"], list)):
+                raise ValueError("Review batch does not match.")
+            for entry in review["review"]:
+                if entry["file"] not in names or not valid_values(entry["values"]):
+                    raise ValueError("Review fields do not match.")
+                saved[entry["file"]] = entry["values"]
+        except (ValueError, TypeError, KeyError) as error:
+            raise ValueError(f"Could not load the saved review at {save_path}: {error}") from error
+
+    filled = set()
+
+    def review_action(source, action, payload):
+        nonlocal saved
         if (source["page"] != report_tab or source["frame"] != report_tab.main_frame
                 or source["frame"].url != report_url):
-            return {"message": "Open the original review report to fill a record."}
-        if (not isinstance(filename, str) or filename not in names or not isinstance(values, dict)
-                or any(not isinstance(values.get(field), str) or not values[field].strip()
-                       for field in fields)):
-            return {"message": "Review the record and provide all required values before filling."}
-        values = {field: values[field].strip() for field in fields}
+            return {"message": "Open the original review report to continue."}
+        if action == "ping":
+            return {"connected": True}
+        if action == "save":
+            if (not isinstance(payload, dict) or set(payload) != names
+                    or not all(valid_values(record) for record in payload.values())):
+                return {"message": "The report values could not be saved."}
+            try:
+                write_saved_review(save_path, expected_batch, payload)
+            except OSError as error:
+                return {"message": f"Save failed. Your edits are still in this tab. {error}"}
+            saved = payload
+            return {"saved": True, "message": f"Saved to {save_path}"}
+        if action != "fill" or not isinstance(payload, dict):
+            return {"message": "Unknown review action."}
+        filename, values = payload.get("name"), payload.get("values")
+        if (not isinstance(filename, str) or filename not in names or not valid_values(values)
+                or not all(value.strip() for value in values.values())):
+            return {"message": "Complete all required values before filling."}
+        if saved.get(filename) != values:
+            return {"message": "Click Save review before filling this record."}
+        if filename in filled:
+            return {"message": "Form already filled for this record in this session."}
         try:
             pdf = matching_pdf(pdf_folder, filename)
             portal, frame = locate_form(context)
@@ -242,14 +394,18 @@ def run_review_tab(context, report_path, pdf_folder, expect, playwright_error, d
                 raise ValueError("Primary File already has a selection. Open a fresh check-in form.")
             fill_form(frame, values, expect, profile)
             select_pdf(frame, pdf)
+            for field, (_, name) in fields.items():
+                expect(frame.locator(f'input[type="text"][name="{name}"]:visible')).to_have_value(values[field])
             portal.bring_to_front()
         except (OSError, ValueError, playwright_error, AssertionError) as error:
             message = str(error).splitlines()
             return {"message": f"Fill stopped. {message[0] if message else 'Check the portal form.'}"}
-        return {"message": "Form filled and PDF selected. Verify the portal form and click Check In there."}
+        filled.add(filename)
+        return {"filled": True,
+                "message": "Form filled and PDF selected. Verify the portal form and click Check In there."}
 
-    report_tab.expose_binding("fillReviewedRouter", fill_reviewed)
-    report_tab.evaluate(REVIEW_CONTROLS)
+    report_tab.expose_binding("reviewEdgeAction", review_action)
+    report_tab.evaluate(REVIEW_CONTROLS, {"saved": saved, "savePath": str(save_path)})
     report_tab.bring_to_front()
     print("Review tab is ready. Close it to stop the helper.")
     report_tab.wait_for_event("close", timeout=0)

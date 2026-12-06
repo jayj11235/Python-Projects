@@ -141,6 +141,9 @@ figure:has(.grid-toggle:checked) .measure svg { display: block; }
 img { display: block; max-width: 100%; height: auto; border: 1px solid #d9e0e8; }
 </style>
 <main><h1>__REPORT_TITLE__</h1>
+<p id="edge-connection" role="status" style="background:#fff1c6;color:#623700;padding:1rem;font-weight:700;border-left:5px solid #965900">
+Review only · Edge not connected. Open this report from the scanning menu to fill the portal.
+</p>
 <p>Expand a filename to compare the extracted values with the scan.</p>
 """
 
