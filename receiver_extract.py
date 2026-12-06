@@ -14,7 +14,8 @@ import pypdfium2 as pdfium
 HEADER_REGION = (385, 39, 610, 144)
 ITEM_REGION = (125, 600, 315, 648)
 ITEM_BARCODE_REGION = (110, 560, 330, 648)
-ITEM_PREVIEW = (25, 565, 330, 680)
+ITEM_PREVIEW = (25, 565, 330, 650)
+PO_PREVIEW = (288, 432, 612, 792)
 
 REPORT_START = """<!doctype html>
 <html lang="en"><meta charset="utf-8">
@@ -30,6 +31,11 @@ dt, figcaption { color: #42536a; font-size: .9rem; }
 dd { margin: .2rem 0; font-weight: 600; }
 .clips { display: flex; flex-wrap: wrap; gap: 1rem; }
 figure { margin: 0; }
+.measure { position: relative; width: fit-content; max-width: 100%; }
+.measure svg { display: none; position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+figure:has(.grid-toggle:checked) .measure svg { display: block; }
+.measure line { stroke: #0073ba; stroke-width: .5; stroke-dasharray: 2 2; }
+.measure text { fill: #004e82; font: 8px system-ui, sans-serif; paint-order: stroke; stroke: white; stroke-width: 2; }
 img { display: block; max-width: 100%; height: auto; border: 1px solid #d9e0e8; }
 </style>
 <main><h1>Receiver verification</h1>
@@ -159,14 +165,30 @@ def render_region(document, index, region, scale):
                                round(bottom * image.height / 792))).convert("L")
 
 
-def scan_clip(document, index, region, label):
+def scan_clip(document, index, region, label, grid=""):
     clip = render_region(document, index, region, scale=2.5)
     buffer = BytesIO()
     clip.save(buffer, format="JPEG", quality=88)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return (f'<figure><figcaption>{label}</figcaption><img loading="lazy" '
+    controls = ('<label><input class="grid-toggle" type="checkbox"> '
+                'Show measurements in inches</label>') if grid else ""
+    return (f'<figure><figcaption>{label}</figcaption>{controls}<div class="measure"><img loading="lazy" '
             f'width="{clip.width}" height="{clip.height}" alt="{label}" '
-            f'src="data:image/jpeg;base64,{encoded}"></figure>')
+            f'src="data:image/jpeg;base64,{encoded}">{grid}</div></figure>')
+
+
+def po_measurement_grid():
+    left, top, right, bottom = PO_PREVIEW
+    width, height = right - left, bottom - top
+    marks = []
+    for x in range(0, width, 36):
+        marks.append(f'<line x1="{x}" y1="0" x2="{x}" y2="{height}"/>'
+                     f'<text x="{x + 3}" y="10">{(left + x) / 72:g}</text>')
+    for y in range(0, height, 36):
+        marks.append(f'<line x1="0" y1="{y}" x2="{width}" y2="{y}"/>'
+                     f'<text x="3" y="{y + 21 if y == 0 else y + 9}">{(top + y) / 72:g}</text>')
+    return (f'<svg viewBox="0 0 {width} {height}" preserveAspectRatio="none" '
+            f'aria-hidden="true">{"".join(marks)}</svg>')
 
 
 def write_review_card(report, path, values, notes, issue):
@@ -185,6 +207,9 @@ def write_review_card(report, path, values, notes, issue):
         with pdfium.PdfDocument(path) as document:
             report.write(scan_clip(document, 0, HEADER_REGION, "Page 1 header"))
             report.write(scan_clip(document, 0, ITEM_PREVIEW, "Page 1 item number area"))
+            if not values.get("purchase_order"):
+                report.write(scan_clip(document, 0, PO_PREVIEW, "Page 1 lower-right PO area",
+                                       grid=po_measurement_grid()))
             if len(document) > 1:
                 if not values.get("item_number") or any("page 2" in note.lower() for note in notes):
                     report.write(scan_clip(document, 1, ITEM_PREVIEW, "Page 2 item number area"))
