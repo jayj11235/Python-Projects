@@ -12,7 +12,8 @@ from pathlib import Path
 import pypdfium2 as pdfium
 
 HEADER_REGION = (385, 39, 610, 144)
-ITEM_REGION = (125, 615, 315, 665)
+ITEM_REGION = (125, 600, 315, 648)
+ITEM_BARCODE_REGION = (110, 560, 330, 648)
 ITEM_PREVIEW = (25, 565, 330, 680)
 
 REPORT_START = """<!doctype html>
@@ -79,31 +80,87 @@ def find_item(text):
     return ""
 
 
+def purchase_order_on_header_row(document):
+    # Use the label's position to recover values placed in a separate OCR text run.
+    with closing(document[0]) as page, closing(page.get_textpage()) as text:
+        width, height = page.get_size()
+        left, top, right, bottom = HEADER_REGION
+        row_width = right * width / 612
+        candidates = set()
+        with closing(text.search("Purchase Order", match_whole_word=False)) as search:
+            while match := search.get_next():
+                index, count = match
+                x, y, _, ceiling = text.get_charbox(index)
+                if not (left * width / 612 <= x < row_width
+                        and height - bottom * height / 792 <= y <= height - top * height / 792):
+                    continue
+                label_end = text.get_charbox(index + count - 1)[2]
+                padding = (ceiling - y) / 4
+                value = text.get_text_bounded(label_end, y - padding, row_width,
+                                              ceiling + padding).strip()
+                value = value.lstrip(":").strip()
+                if IDENTIFIER.fullmatch(value):
+                    candidates.add(value)
+    return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+def item_from_page(document, index, text):
+    import zxingcpp
+
+    printed = find_item(text)
+    image = render_region(document, index, ITEM_BARCODE_REGION, scale=4)
+    formats = zxingcpp.BarcodeFormat.AllLinear
+    decoded = {code.text for code in zxingcpp.read_barcodes(image, formats=formats)}
+    if not decoded:
+        for threshold in (95, 150):
+            contrast = image.point([0] * threshold + [255] * (256 - threshold))
+            decoded.update(code.text for code in zxingcpp.read_barcodes(
+                contrast, formats=formats, binarizer=zxingcpp.Binarizer.FixedThreshold,
+            ))
+    if len(decoded) > 1 or (decoded and printed and printed not in decoded):
+        return "", "Item text and barcode disagree, or multiple barcodes were found"
+    if decoded:
+        identifier = next(iter(decoded))
+        if IDENTIFIER.fullmatch(identifier):
+            return identifier, ""
+    return printed, ""
+
+
 def extract(path):
     notes = []
     with pdfium.PdfDocument(path) as document:
         (header, item), page_one_text = read_regions(document, 0, (HEADER_REGION, ITEM_REGION))
         values = header_values(header)
-        values["item_number"] = find_item(item)
+        if not values["purchase_order"]:
+            values["purchase_order"] = purchase_order_on_header_row(document)
+        values["item_number"], conflict = item_from_page(document, 0, item)
         if not page_one_text:
             notes.append("Page 1 has no searchable text")
-        if not values["item_number"] and len(document) > 1:
+        if not values["item_number"] and not conflict and len(document) > 1:
             (item,), page_two_text = read_regions(document, 1, (ITEM_REGION,))
-            values["item_number"] = find_item(item)
-            if not page_two_text:
+            values["item_number"], conflict = item_from_page(document, 1, item)
+            if values["item_number"]:
+                notes.append("Item Number found on page 2")
+            if not page_two_text and not values["item_number"]:
                 notes.append("Page 2 has no searchable text")
+        if conflict:
+            notes.append(conflict)
     return values, notes
 
 
-def scan_clip(document, index, region, label):
+def render_region(document, index, region, scale):
     with closing(document[index]) as page:
-        with closing(page.render(scale=2.5)) as bitmap:
+        with closing(page.render(scale=scale)) as bitmap:
             image = bitmap.to_pil()
             left, top, right, bottom = region
-            clip = image.crop((round(left * image.width / 612),
+            return image.crop((round(left * image.width / 612),
                                round(top * image.height / 792),
                                round(right * image.width / 612),
                                round(bottom * image.height / 792))).convert("L")
+
+
+def scan_clip(document, index, region, label):
+    clip = render_region(document, index, region, scale=2.5)
     buffer = BytesIO()
     clip.save(buffer, format="JPEG", quality=88)
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -112,11 +169,13 @@ def scan_clip(document, index, region, label):
             f'src="data:image/jpeg;base64,{encoded}"></figure>')
 
 
-def write_review_card(report, path, values, issue):
+def write_review_card(report, path, values, notes, issue):
     status = "Needs review" if issue else "Extracted"
     report.write(f"<details><summary>{escape(path.name)} · {status}</summary>")
     if issue:
         report.write(f"<p>{escape(issue)}</p>")
+    elif notes:
+        report.write(f"<p>{escape('. '.join(notes))}</p>")
     labels = ("Receiver Number", "Receipt Date", "Purchase Order", "Item Number")
     report.write("<dl>")
     for field, label in zip(FIELDS, labels):
@@ -127,8 +186,7 @@ def write_review_card(report, path, values, issue):
             report.write(scan_clip(document, 0, HEADER_REGION, "Page 1 header"))
             report.write(scan_clip(document, 0, ITEM_PREVIEW, "Page 1 item number area"))
             if len(document) > 1:
-                (item,), _ = read_regions(document, 0, (ITEM_REGION,))
-                if not find_item(item):
+                if not values.get("item_number") or any("page 2" in note.lower() for note in notes):
                     report.write(scan_clip(document, 1, ITEM_PREVIEW, "Page 2 item number area"))
     except (OSError, ValueError, RuntimeError, pdfium.PdfiumError):
         report.write("<p>Some scan clips could not be displayed.</p>")
@@ -146,8 +204,9 @@ def main():
         parser.error("Choose a new .html filename for the verification report.")
     try:
         import PIL
+        import zxingcpp
     except ImportError:
-        parser.error("Install Pillow to generate scan clips.")
+        parser.error("Install Pillow and zxing-cpp to generate clips and read barcodes.")
     paths = sorted(path for path in args.input_folder.iterdir()
                    if path.is_file() and path.suffix.lower() == ".pdf")
     if not paths:
@@ -158,6 +217,7 @@ def main():
         report.write(f"<p>{len(paths):,} PDFs in this report.</p>")
         for path in paths:
             values = {}
+            notes = []
             issue = ""
             try:
                 values, notes = extract(path)
@@ -169,7 +229,7 @@ def main():
                     issue = ". ".join(["Missing or unreadable " + ", ".join(missing), *notes])
             if not issue:
                 complete += 1
-            write_review_card(report, path, values, issue)
+            write_review_card(report, path, values, notes, issue)
         report.write("</main></html>")
     print(f"{complete} complete, {len(paths) - complete} to review.", file=sys.stderr)
 
