@@ -7,7 +7,6 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 DOCUMENT_TYPES = ("receivers", "routers-travelers", "call-sheets", "shipper-worksheets")
-EXTRACTABLE = {"receivers", "routers-travelers", "shipper-worksheets"}
 
 
 def choose_path(title, initial, *, filetype=None, text_only=False):
@@ -74,16 +73,12 @@ def main():
         if choice not in ("1", "2", "3", "4"):
             continue
         document_type = DOCUMENT_TYPES[int(choice) - 1]
-        if document_type in EXTRACTABLE:
-            print("  1. Extract a batch")
-        else:
-            print("This layout still needs field measurements.")
+        print("  1. Extract a batch")
         print("  2. Measure a sample PDF")
-        if document_type in EXTRACTABLE:
-            print("  3. Open review report with Fill in Edge")
+        print("  3. Open review report with Fill in Edge")
         print("  0. Back")
         action = input("Select an action: ").strip()
-        if action == "3" and document_type in EXTRACTABLE:
+        if action == "3":
             report = choose_path("Choose the HTML review report", last_output or last_input,
                                  filetype=("HTML reports", "*.html"), text_only=args.text_paths)
             if report is None:
@@ -104,7 +99,7 @@ def main():
                 continue
             last_output = report.resolve().parent
             last_input = folder.resolve()
-            print("Keep your work Edge window open with debugging enabled and a blank New Check-in tab.")
+            print("Keep your signed-in portal window open in Edge with debugging enabled.")
             run("edge_form_helper.py", report, "--review-tab", "--attach-work-profile",
                 "--pdf-folder", last_input, "--document-type", document_type)
             continue
@@ -121,7 +116,7 @@ def main():
             source = sample
             report_name = f"{document_type}_{sample.stem}_measurements"
             extra_args = ()
-        elif action == "1" and document_type in EXTRACTABLE:
+        elif action == "1":
             folder = choose_path("Choose the input PDF folder", last_input, text_only=args.text_paths)
             if folder is None:
                 continue

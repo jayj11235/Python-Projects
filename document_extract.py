@@ -21,6 +21,12 @@ PO_BARCODE_REGION = (342, 720, 540, 792)
 PO_BARCODE_NOTE = "Purchase Order read from the lower-right barcode"
 
 COPY_SCRIPT = """const records = [...document.querySelectorAll("details[data-file]")];
+document.querySelector("#expand-records").onclick = () => {
+    for (const record of records) record.open = true;
+};
+document.querySelector("#collapse-records").onclick = () => {
+    for (const record of records) record.open = false;
+};
 const reviewStatus = document.querySelector("#review-status");
 const batchId = document.querySelector("#review-controls").dataset.batch;
 const fields = record => [...record.querySelectorAll("input[data-field]")];
@@ -135,6 +141,8 @@ img { display: block; max-width: 100%; height: auto; border: 1px solid #d9e0e8; 
 Review only · Edge not connected. Open this report from the scanning menu to fill the portal.
 </p>
 <p>Expand a filename to compare the extracted values with the scan.</p>
+<p><button type="button" id="expand-records">Expand all</button>
+<button type="button" id="collapse-records">Collapse all</button></p>
 """
 
 FIELD_LABELS = {
@@ -153,6 +161,8 @@ SHIPPER_LABELS = {
     "customer_po": r"Cust(?:omer)?\.?[ 	]+P\.?O\.?",
     "order_number": r"Order(?:[ 	]+(?:Number|No\.?|#))?",
 }
+CALL_FIELDS = {"call_no": "Call No"}
+CALL_NO_BOX = (6.95, 1.90, 8.16, 2.23)
 ROUTER_FIELDS = {
     "work_order": "Work Order",
     "id": "ID",
@@ -163,7 +173,7 @@ ROUTER_FIELDS = {
 ROUTER_TEXT_BOXES = {
     "work_order": (1.31, 1.62, 2.05, 1.82),
     "id": (1.30, 1.78, 2.04, 1.99),
-    "item_number": (1.30, 1.98, 2.02, 2.15),
+    "item_number": (1.30, 1.98, 2.90, 2.15),
     "release_date": (7.27, 1.83, 7.90, 2.00),
 }
 ROUTER_BARCODE_BOXES = {
@@ -171,7 +181,7 @@ ROUTER_BARCODE_BOXES = {
     "item_number": (2.16, 0.25, 3.43, 1.00),
 }
 ROUTER_PREVIEWS = (
-    ((0.25, 1.45, 2.15, 2.27), "Work Order, ID and Item Number"),
+    ((0.25, 1.45, 3.02, 2.27), "Work Order, ID and Item Number"),
     ((6.1, 1.65, 8.15, 2.12), "Release Date"),
     (ROUTER_BARCODE_BOXES["id"], "ID barcode"),
     (ROUTER_BARCODE_BOXES["item_number"], "Item Number barcode"),
@@ -377,6 +387,18 @@ def extract_shipper(path):
     return values, notes
 
 
+def extract_call_sheet(path):
+    with pdfium.PdfDocument(path) as document:
+        (text,), has_text = read_regions(document, 0, (letter_points(CALL_NO_BOX),))
+    call_no = re.sub(r"^Call\s+No(?:\.?\s*:\s*|\.?\s+|\.?$)", "", text.strip(),
+                     flags=re.IGNORECASE)
+    if len(call_no) <= 30 and IDENTIFIER.fullmatch(call_no):
+        return {"call_no": call_no}, []
+    note = ("Check the page 1 Call No preview" if has_text
+            else "Page 1 has no searchable text. Enter the Call No from the preview.")
+    return {"call_no": ""}, [note]
+
+
 def render_region(document, index, region, scale):
     with closing(document[index]) as page:
         with closing(page.render(scale=scale)) as bitmap:
@@ -442,6 +464,8 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
                     report.write(scan_clip(document, 0, letter_points(box), label))
             elif document_type == "shipper-worksheets":
                 report.write(scan_clip(document, 0, (0, 0, 612, 792), "Page 1 worksheet"))
+            elif document_type == "call-sheets":
+                report.write(scan_clip(document, 0, letter_points(CALL_NO_BOX), "Page 1 Call No"))
             else:
                 report.write(scan_clip(document, 0, HEADER_REGION, "Page 1 header"))
                 report.write(scan_clip(document, 0, ITEM_PREVIEW, "Page 1 item number area"))
@@ -472,14 +496,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_folder", type=Path)
     parser.add_argument("output_html", type=Path)
-    parser.add_argument("--document-type", choices=("receivers", "routers-travelers", "shipper-worksheets"),
-                        default="receivers")
-    args = parser.parse_args()
-    fields, read_record, title = {
+    profiles = {
         "receivers": (FIELD_LABELS, extract, "Receiver verification"),
         "routers-travelers": (ROUTER_FIELDS, extract_router, "Routers–Travelers verification"),
         "shipper-worksheets": (SHIPPER_FIELDS, extract_shipper, "Shipper-Worksheets verification"),
-    }[args.document_type]
+        "call-sheets": (CALL_FIELDS, extract_call_sheet, "Call Sheet verification"),
+    }
+    parser.add_argument("--document-type", choices=profiles, default="receivers")
+    args = parser.parse_args()
+    fields, read_record, title = profiles[args.document_type]
     if not args.input_folder.is_dir():
         parser.error("The input folder does not exist.")
     if args.output_html.suffix.lower() != ".html" or args.output_html.exists():
@@ -493,6 +518,9 @@ def main():
                    if path.is_file() and path.suffix.lower() == ".pdf")
     if not paths:
         parser.error("The input folder contains no PDFs.")
+    total = len(paths)
+    interactive = sys.stderr.isatty()
+    print(f"Preparing {total:,} PDFs…", file=sys.stderr, flush=True)
     fingerprint = batch_fingerprint(args.input_folder, paths, args.document_type)
     complete = 0
     with args.output_html.open("x", encoding="utf-8") as report:
@@ -505,9 +533,13 @@ def main():
                      f'data-batch="{fingerprint}" data-save-name="{save_name}">'
                      '<button type="button" id="save-review">Save review</button> '
                      '<label>Load saved review <input type="file" id="load-review" accept=".json"></label>'
-                     '<p id="review-status" role="status">Save before closing to keep corrections and readiness marks.</p>'
+                     '<p id="review-status" role="status">Save before closing to keep corrections.</p>'
                      '</section>')
-        for path in paths:
+        for index, path in enumerate(paths, 1):
+            if interactive or index == 1 or index == total or index % 25 == 0:
+                prefix = "\r" if interactive else ""
+                print(f"{prefix}Processing PDF {index:,} of {total:,}…",
+                      end="" if interactive else "\n", file=sys.stderr, flush=True)
             values = {}
             notes = []
             issue = ""
@@ -523,7 +555,9 @@ def main():
                 complete += 1
             write_review_card(report, path, values, notes, issue, fields, args.document_type)
         report.write(f"</main><script>{COPY_SCRIPT}</script></html>")
-    print(f"{complete} complete, {len(paths) - complete} to review.", file=sys.stderr)
+    if interactive:
+        print(file=sys.stderr)
+    print(f"{complete:,} complete, {total - complete:,} to review.", file=sys.stderr)
 
 
 if __name__ == "__main__":

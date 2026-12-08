@@ -6,14 +6,15 @@ import re
 from tempfile import NamedTemporaryFile
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 EDGE_DEBUG_ENDPOINT = "http://127.0.0.1:9222"
 PORTAL_HOST = "dm.tcc.etn.com"
+CHECK_IN_PROFILE = "Aerospace - East Providence, RI"
 CHECK_IN_URL = f"https://{PORTAL_HOST}/urm/idcplg?" + urlencode({
     "IdcService": "CHECKIN_NEW_FORM",
     "dpTriggerValue": "AeroWARRI",
-    "dpDisplayLabel": "Aerospace - East Providence, RI",
+    "dpDisplayLabel": CHECK_IN_PROFILE,
 })
 TYPE = "Manufacturing Records"
 SUBTYPE = "Routers-Travelers"
@@ -36,6 +37,9 @@ PROFILES = {
         "customer_po": ("Customer PO", "xText13"),
         "order_number": ("Order Number", "xText14"),
     }, "Shipper-Worksheets verification"),
+    "call-sheets": (TYPE, "Call Sheet", {
+        "call_no": ("Call No", "xText17"),
+    }, "Call Sheet verification"),
 }
 TYPE_SELECTOR = 'select[name="xRM_RecordType"]:visible'
 SUBTYPE_SELECTOR = 'select[name="xMemo1"]:visible'
@@ -109,13 +113,53 @@ def check_in_form(frame):
     return form
 
 
-def locate_form(context):
+def open_aerospace_form(portal_frames):
+    candidates = []
+    for page, frame in portal_frames:
+        link = frame.locator('li[id="MENU_A_NEW_CHECK_IN"] a[target="contentFrame"]').filter(
+            has_text=re.compile(rf"^\s*{re.escape(CHECK_IN_PROFILE)}\s*$")
+        )
+        link_count = link.count()
+        if not link_count:
+            continue
+        targets = [target for target in page.frames if target.name == "contentFrame"]
+        if link_count != 1 or len(targets) != 1:
+            raise ValueError(f"Could not identify one {CHECK_IN_PROFILE} New Check-In menu and form area.")
+        href = link.get_attribute("href")
+        url = urljoin(frame.url, href or "")
+        parts = urlsplit(url)
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if (on_portal(url) and parts.path == "/urm/idcplg"
+                and query.get("IdcService") == ["CHECKIN_NEW_FORM"]
+                and query.get("dpTriggerValue") == ["AeroWARRI"]):
+            candidates.append((page, targets[0], url))
+    if len(candidates) != 1:
+        raise ValueError(f"Could not identify one {CHECK_IN_PROFILE} New Check-In link. "
+                         "Keep one signed-in portal window open, or open the blank form manually.")
+
+    page, frame, url = candidates[0]
+    frame.goto(url, wait_until="domcontentloaded")
+    if not on_portal(frame.url):
+        raise ValueError("New Check-In left the portal. Sign in and retry.")
+    frame.locator(PRIMARY_FILE_SELECTOR).wait_for(state="visible")
+    if check_in_form(frame) is None:
+        raise ValueError("New Check-In opened but the expected form could not be identified.")
+    return page, frame
+
+
+def locate_form(context, *, open_blank=False):
+    portal_frames = [(page, frame) for page in context.pages for frame in page.frames
+                     if on_portal(frame.url)]
     recognized = []
-    for page in context.pages:
-        for frame in page.frames:
-            if check_in_form(frame) is not None:
-                recognized.append((page, frame))
+    for page, frame in portal_frames:
+        if check_in_form(frame) is not None:
+            recognized.append((page, frame))
     if not recognized:
+        if open_blank:
+            if any(frame.locator(PRIMARY_FILE_SELECTOR).count() for _, frame in portal_frames):
+                raise ValueError("A Check In form is already open but could not be identified. "
+                                 "Review that form in the portal before retrying.")
+            return open_aerospace_form(portal_frames)
         raise ValueError("No Check In form found in this connected Edge session. "
                          "Open New Check-in from the portal menu in this work profile.")
     available = [
@@ -412,11 +456,13 @@ def run_review_tab(context, report_path, pdf_folder, expect, playwright_error, d
             return {"message": "Complete all required values before filling."}
         if saved.get(filename) != values:
             return {"message": "Click Save review before filling this record."}
+        if document_type == "call-sheets" and len(values["call_no"]) > 30:
+            return {"message": "Call No must be 30 characters or fewer."}
         if filename in filled:
             return {"message": "Form already filled for this record in this session."}
         try:
             pdf = matching_pdf(pdf_folder, filename)
-            portal, frame = locate_form(context)
+            portal, frame = locate_form(context, open_blank=True)
             file_input = frame.locator(PRIMARY_FILE_SELECTOR)
             file_input.wait_for(state="visible")
             if file_input.evaluate("input => input.files.length"):
