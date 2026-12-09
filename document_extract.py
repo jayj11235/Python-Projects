@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import json
 import re
 import sys
 from contextlib import closing
@@ -19,8 +20,13 @@ ITEM_PREVIEW = (25, 565, 330, 650)
 PO_PREVIEW = (288, 432, 612, 792)
 PO_BARCODE_REGION = (342, 720, 540, 792)
 PO_BARCODE_NOTE = "Purchase Order read from the lower-right barcode"
+TRAILING_DASHES = "-‐‑‒–—−"
 
 COPY_SCRIPT = """const records = [...document.querySelectorAll("details[data-file]")];
+const trailingDashes = __TRAILING_DASHES__;
+const completeRecords = new Set();
+const completeCount = document.querySelector("#complete-count");
+const reviewCount = document.querySelector("#review-count");
 document.querySelector("#expand-records").onclick = () => {
     for (const record of records) record.open = true;
 };
@@ -32,14 +38,34 @@ const batchId = document.querySelector("#review-controls").dataset.batch;
 const fields = record => [...record.querySelectorAll("input[data-field]")];
 function refresh(record) {
     const inputs = fields(record);
-    for (const input of inputs) input.nextElementSibling.disabled = !input.value.trim();
+    let missing = false;
+    let flagged = false;
+    for (const input of inputs) {
+        const value = input.value.trim();
+        const endsInDash = value.length > 0 && trailingDashes.includes(value.at(-1));
+        input.nextElementSibling.disabled = !value;
+        document.getElementById(input.getAttribute("aria-describedby")).hidden = !endsInDash;
+        input.setAttribute("aria-invalid", String(endsInDash));
+        missing ||= !value;
+        flagged ||= endsInDash;
+    }
+    const needsReview = missing || flagged;
+    if (needsReview) completeRecords.delete(record);
+    else completeRecords.add(record);
+    record.toggleAttribute("data-review-warning", flagged);
     if (!record.dataset.formFilled) {
-        record.querySelector(".record-status").textContent = inputs.some(input => !input.value.trim())
-            ? "Needs review" : "Values available";
+        record.querySelector(".record-status").textContent = needsReview ? "Needs review" : "Values available";
     }
 }
+function refreshCounts() {
+    completeCount.textContent = completeRecords.size.toLocaleString("en-US");
+    reviewCount.textContent = (records.length - completeRecords.size).toLocaleString("en-US");
+}
 document.addEventListener("input", event => {
-    if (event.target.matches("input[data-field]")) refresh(event.target.closest("details"));
+    if (event.target.matches("input[data-field]")) {
+        refresh(event.target.closest("details"));
+        refreshCounts();
+    }
 });
 document.addEventListener("click", async event => {
     const button = event.target.closest("button[data-copy]");
@@ -97,6 +123,7 @@ document.querySelector("#load-review").onchange = async event => {
             }
             refresh(record);
         }
+        refreshCounts();
         reviewStatus.textContent = "Saved review loaded.";
     } catch (error) {
         reviewStatus.textContent = "Could not load review: " + error.message;
@@ -104,7 +131,8 @@ document.querySelector("#load-review").onchange = async event => {
         event.target.value = "";
     }
 };
-records.forEach(refresh);"""
+records.forEach(refresh);
+refreshCounts();""".replace("__TRAILING_DASHES__", json.dumps(TRAILING_DASHES))
 COPY_SCRIPT_HASH = base64.b64encode(sha256(COPY_SCRIPT.encode("utf-8")).digest()).decode("ascii")
 
 REPORT_START = """<!doctype html>
@@ -122,6 +150,9 @@ dt, figcaption { color: #42536a; font-size: .9rem; }
 dd { margin: .2rem 0; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 dd input { min-width: 0; width: 9rem; max-width: 100%; font: inherit; }
 dd input::placeholder { color: #b42318; opacity: 1; }
+dd input[aria-invalid="true"] { background: #fff1c6; border: 2px solid #965900; }
+.field-warning { flex-basis: 100%; color: #623700; font-size: .85rem; }
+details[data-review-warning] .record-status { background: #fff1c6; color: #623700; padding: .1rem .35rem; }
 .review-controls { background: white; padding: .8rem; border-radius: .5rem; }
 button[data-copy] { font: inherit; font-size: .85rem; padding: .2rem .5rem; cursor: pointer; }
 button[data-copy]:disabled { cursor: default; }
@@ -137,6 +168,8 @@ figure:has(.grid-toggle:checked) .measure svg { display: block; }
 img { display: block; max-width: 100%; height: auto; border: 1px solid #d9e0e8; }
 </style>
 <main><h1>__REPORT_TITLE__</h1>
+<p aria-live="polite"><strong>__PDF_COUNT__</strong> PDFs ·
+<strong id="complete-count">—</strong> complete · <strong id="review-count">—</strong> to review</p>
 <p id="edge-connection" role="status" style="background:#fff1c6;color:#623700;padding:1rem;font-weight:700;border-left:5px solid #965900">
 Review only · Edge not connected. Open this report from the scanning menu to fill the portal.
 </p>
@@ -436,8 +469,8 @@ def po_measurement_grid():
             f'aria-hidden="true">{"".join(marks)}</svg>')
 
 
-def write_review_card(report, path, values, notes, issue, fields, document_type):
-    status = "Needs review" if issue else "Extracted"
+def write_review_card(report, path, values, notes, issue, fields, document_type, index):
+    status = "Needs review" if issue or any(ends_in_dash(value) for value in values.values()) else "Extracted"
     filename = escape(path.name)
     report.write(f'<details data-file="{filename}"><summary>{filename} · '
                  f'<span class="record-status">{status}</span></summary>')
@@ -449,12 +482,14 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
     for field, label in fields.items():
         value = values.get(field)
         disabled = " disabled" if not value else ""
+        warning_id = f"warning-{index}-{field}"
         report.write(
             f'<div><dt>{label}</dt><dd>'
             f'<input type="text" autocomplete="off" aria-label="{label}" data-field="{field}" '
-            f'value="{escape(value or "")}" placeholder="Missing">'
+            f'value="{escape(value or "")}" placeholder="Missing" aria-describedby="{warning_id}">'
             f'<button type="button" data-copy="{label}" aria-label="Copy {label}"{disabled}>'
-            'Copy</button></dd></div>'
+            f'Copy</button><span class="field-warning" id="{warning_id}" hidden>'
+            'Ends in a dash. Verify against the scan.</span></dd></div>'
         )
     report.write('</dl><p class="copy-status" role="status"></p><div class="clips">')
     try:
@@ -480,6 +515,10 @@ def write_review_card(report, path, values, notes, issue, fields, document_type)
     except (OSError, ValueError, RuntimeError, pdfium.PdfiumError):
         report.write("<p>Some scan clips could not be displayed.</p>")
     report.write("</div></details>\n")
+
+
+def ends_in_dash(value):
+    return value.rstrip().endswith(tuple(TRAILING_DASHES))
 
 
 def batch_fingerprint(folder, paths, document_type):
@@ -526,8 +565,8 @@ def main():
     with args.output_html.open("x", encoding="utf-8") as report:
         report.write(REPORT_START.replace("__COPY_HASH__", COPY_SCRIPT_HASH)
                      .replace("__REPORT_TITLE__", title)
+                     .replace("__PDF_COUNT__", f"{total:,}")
                      .replace("__BATCH_FOLDER__", escape(str(args.input_folder.resolve()))))
-        report.write(f"<p>{len(paths):,} PDFs in this report.</p>")
         save_name = escape(args.output_html.stem + "_review.json")
         report.write(f'<section id="review-controls" class="review-controls" '
                      f'data-batch="{fingerprint}" data-save-name="{save_name}">'
@@ -551,9 +590,9 @@ def main():
                 missing = [field for field in fields if not values[field]]
                 if missing:
                     issue = ". ".join(["Missing or unreadable " + ", ".join(fields[field] for field in missing), *notes])
-            if not issue:
+            if not issue and not any(ends_in_dash(value) for value in values.values()):
                 complete += 1
-            write_review_card(report, path, values, notes, issue, fields, args.document_type)
+            write_review_card(report, path, values, notes, issue, fields, args.document_type, index)
         report.write(f"</main><script>{COPY_SCRIPT}</script></html>")
     if interactive:
         print(file=sys.stderr)
