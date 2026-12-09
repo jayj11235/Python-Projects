@@ -192,9 +192,9 @@ SHIPPER_FIELDS = {
     "order_number": "Order Number",
 }
 SHIPPER_PREVIEW_BOXES = {
-    "packslip_number": (6.67, 0.34, 7.67, 0.67),
-    "customer_po": (6.51, 0.68, 7.50, 0.90),
-    "order_number": (0.37, 3.36, 0.96, 3.51),
+    "packslip_number": (5.62, 0.37, 7.70, 0.67),
+    "customer_po": (5.62, 0.66, 7.70, 0.89),
+    "order_number": (0.32, 3.15, 0.97, 3.54),
 }
 SHIPPER_LABELS = {
     "packslip_number": r"Pack[ 	]*slip(?:[ 	]+(?:Number|No\.?|#))?",
@@ -414,14 +414,20 @@ def extract_router(path):
 
 def extract_shipper(path):
     with pdfium.PdfDocument(path) as document:
-        (text,), has_text = read_regions(document, 0, ((0, 0, 612, 792),))
+        order_box = letter_points(SHIPPER_PREVIEW_BOXES["order_number"])
+        (text, order_text), has_text = read_regions(document, 0, ((0, 0, 612, 792), order_box))
     values = {}
     lines = "\n".join(text.splitlines())
+    order_lines = [line.strip() for line in order_text.splitlines() if line.strip()]
     for field, label in SHIPPER_LABELS.items():
         matches = set(re.findall(
             rf"^[ 	]*(?>{label})(?:[ 	]*:[ 	]*|[ 	]+)([A-Za-z0-9][A-Za-z0-9._/-]*)[ 	]*$",
             lines, flags=re.IGNORECASE | re.MULTILINE,
         ))
+        if (field == "order_number" and len(order_lines) == 2
+                and re.fullmatch(rf"{label}\s*:?", order_lines[0], flags=re.IGNORECASE)
+                and IDENTIFIER.fullmatch(order_lines[1])):
+            matches.add(order_lines[1])
         values[field] = next(iter(matches)) if len(matches) == 1 else ""
     notes = [] if has_text else ["Page 1 has no searchable text. Enter the values from the preview."]
     return values, notes
