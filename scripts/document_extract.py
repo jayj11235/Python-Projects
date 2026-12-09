@@ -191,11 +191,8 @@ SHIPPER_FIELDS = {
     "customer_po": "Customer PO",
     "order_number": "Order Number",
 }
-SHIPPER_PREVIEW_BOXES = {
-    "packslip_number": (5.62, 0.37, 7.70, 0.67),
-    "customer_po": (5.62, 0.66, 7.70, 0.89),
-    "order_number": (0.32, 3.15, 0.97, 3.54),
-}
+SHIPPER_HEADER_BOX = (5.46, 0.18, 8.10, 1.03)
+SHIPPER_ORDER_BOX = (0.21, 3.00, 1.13, 3.77)
 SHIPPER_LABELS = {
     "packslip_number": r"Pack[ 	]*slip(?:[ 	]+(?:Number|No\.?|#))?",
     "customer_po": r"Cust(?:omer)?\.?[ 	]+P\.?O\.?",
@@ -413,21 +410,24 @@ def extract_router(path):
 
 
 def extract_shipper(path):
+    regions = ((0, 0, 612, 792), letter_points(SHIPPER_HEADER_BOX), letter_points(SHIPPER_ORDER_BOX))
     with pdfium.PdfDocument(path) as document:
-        order_box = letter_points(SHIPPER_PREVIEW_BOXES["order_number"])
-        (text, order_text), has_text = read_regions(document, 0, ((0, 0, 612, 792), order_box))
+        texts, has_text = read_regions(document, 0, regions)
+    page_text, header_text, order_text = (
+        "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+        for text in texts
+    )
     values = {}
-    lines = "\n".join(text.splitlines())
-    order_lines = [line.strip() for line in order_text.splitlines() if line.strip()]
+    bare_label = re.compile("|".join(SHIPPER_LABELS.values()), flags=re.IGNORECASE)
     for field, label in SHIPPER_LABELS.items():
-        matches = set(re.findall(
-            rf"^[ 	]*(?>{label})(?:[ 	]*:[ 	]*|[ 	]+)([A-Za-z0-9][A-Za-z0-9._/-]*)[ 	]*$",
-            lines, flags=re.IGNORECASE | re.MULTILINE,
-        ))
-        if (field == "order_number" and len(order_lines) == 2
-                and re.fullmatch(rf"{label}\s*:?", order_lines[0], flags=re.IGNORECASE)
-                and IDENTIFIER.fullmatch(order_lines[1])):
-            matches.add(order_lines[1])
+        box_text = order_text if field == "order_number" else header_text
+        inline = re.compile(rf"^(?>{label})(?: *: *| +)({IDENTIFIER.pattern})$",
+                            flags=re.IGNORECASE | re.MULTILINE)
+        matches = set(inline.findall(page_text))
+        matches.update(inline.findall(box_text))
+        stacked = re.findall(rf"^{label} *:?\n({IDENTIFIER.pattern})$", box_text,
+                             flags=re.IGNORECASE | re.MULTILINE)
+        matches.update(value for value in stacked if not bare_label.fullmatch(value))
         values[field] = next(iter(matches)) if len(matches) == 1 else ""
     notes = [] if has_text else ["Page 1 has no searchable text. Enter the values from the preview."]
     return values, notes
@@ -511,8 +511,9 @@ def write_review_card(report, path, values, notes, issue, fields, document_type,
                 for box, label in ROUTER_PREVIEWS:
                     report.write(scan_clip(document, 0, letter_points(box), label))
             elif document_type == "shipper-worksheets":
-                for field, box in SHIPPER_PREVIEW_BOXES.items():
-                    report.write(scan_clip(document, 0, letter_points(box), f"Page 1 {fields[field]}"))
+                report.write(scan_clip(document, 0, letter_points(SHIPPER_HEADER_BOX),
+                                       "Page 1 Packslip Number and Customer PO"))
+                report.write(scan_clip(document, 0, letter_points(SHIPPER_ORDER_BOX), "Page 1 Order Number"))
             elif document_type == "call-sheets":
                 report.write(scan_clip(document, 0, letter_points(CALL_NO_BOX), "Page 1 Call No"))
             else:
