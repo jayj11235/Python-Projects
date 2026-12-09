@@ -10,10 +10,11 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 EDGE_DEBUG_ENDPOINT = "http://127.0.0.1:9222"
 PORTAL_HOST = "dm.tcc.etn.com"
-CHECK_IN_PROFILE = "Aerospace - East Providence, RI"
+CHECK_IN_PROFILE = "Aerospace"
+CHECK_IN_TRIGGER = "AeroWARRI"
 CHECK_IN_URL = f"https://{PORTAL_HOST}/urm/idcplg?" + urlencode({
     "IdcService": "CHECKIN_NEW_FORM",
-    "dpTriggerValue": "AeroWARRI",
+    "dpTriggerValue": CHECK_IN_TRIGGER,
     "dpDisplayLabel": CHECK_IN_PROFILE,
 })
 TYPE = "Manufacturing Records"
@@ -116,28 +117,24 @@ def check_in_form(frame):
 def open_aerospace_form(portal_frames):
     candidates = []
     for page, frame in portal_frames:
-        link = frame.locator('li[id="MENU_A_NEW_CHECK_IN"] a[target="contentFrame"]').filter(
-            has_text=re.compile(rf"^\s*{re.escape(CHECK_IN_PROFILE)}\s*$")
-        )
-        link_count = link.count()
-        if not link_count:
-            continue
-        targets = [target for target in page.frames if target.name == "contentFrame"]
-        if link_count != 1 or len(targets) != 1:
-            raise ValueError(f"Could not identify one {CHECK_IN_PROFILE} New Check-In menu and form area.")
-        href = link.get_attribute("href")
-        url = urljoin(frame.url, href or "")
-        parts = urlsplit(url)
-        query = parse_qs(parts.query, keep_blank_values=True)
-        if (on_portal(url) and parts.path == "/urm/idcplg"
-                and query.get("IdcService") == ["CHECKIN_NEW_FORM"]
-                and query.get("dpTriggerValue") == ["AeroWARRI"]):
-            candidates.append((page, targets[0], url))
+        links = frame.locator('li[id="MENU_A_NEW_CHECK_IN"] a[target="contentFrame"][href]')
+        for link in links.all():
+            url = urljoin(frame.url, link.get_attribute("href") or "")
+            parts = urlsplit(url)
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if (on_portal(url) and parts.path == "/urm/idcplg"
+                    and query.get("IdcService") == ["CHECKIN_NEW_FORM"]
+                    and query.get("dpTriggerValue") == [CHECK_IN_TRIGGER]):
+                candidates.append((page, url))
     if len(candidates) != 1:
         raise ValueError(f"Could not identify one {CHECK_IN_PROFILE} New Check-In link. "
                          "Keep one signed-in portal window open, or open the blank form manually.")
 
-    page, frame, url = candidates[0]
+    page, url = candidates[0]
+    targets = [frame for frame in page.frames if frame.name == "contentFrame"]
+    if len(targets) != 1:
+        raise ValueError(f"Could not identify one {CHECK_IN_PROFILE} New Check-In form area.")
+    frame = targets[0]
     frame.goto(url, wait_until="domcontentloaded")
     if not on_portal(frame.url):
         raise ValueError("New Check-In left the portal. Sign in and retry.")
