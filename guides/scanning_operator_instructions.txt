@@ -1,0 +1,40 @@
+SCANNING AND EDGE CHECK-IN
+Operator instructions for document batches
+
+Start a session
+1. Open Microsoft Edge normally and sign in to the company portal.
+2. In a separate Edge tab, open edge://inspect. Select Remote debugging, then check
+   Allow remote debugging for this browser instance.
+3. Keep the signed-in portal open in its own Edge window.
+4. Double-click check_in_scans.cmd and select Open review report. Choose the HTML
+   report prepared by the admin. If prompted, choose the folder containing the
+   PDFs for that report.
+5. If Edge asks whether to allow the debugging connection, approve the connection
+   for this session.
+
+Process a record
+1. Confirm the report banner says Edge connected. If it says Review only, open
+   the report from Check In Scans.
+2. Compare the values with the scan clips and correct blanks or errors. Click
+   Save review. The status shows where it saved, beside the HTML report. The
+   helper loads those values when you reopen the same report.
+3. Click Ready for entry. The helper uses an open blank form or opens
+   New Check-In > Aerospace... After it verifies the fields
+   and selected PDF, the report shows Form filled and the portal comes forward.
+4. Confirm the document type, values, and Primary File name. Click Check In
+   yourself and wait for the portal confirmation. If the outcome is unclear,
+   search for the record before trying again.
+5. After confirmation, return to the report for the next record.
+   If filling stops partway through, review that form before retrying.
+
+End a session
+1. If you have unsaved changes, click Save review. Keep the saved review and the
+   HTML together in the usual company-approved location.
+2. Close the review report tab to stop the helper. Exit the scanning menu if it is
+   still open.
+3. Return to edge://inspect > Remote debugging and uncheck Allow remote debugging
+   for this browser instance. Confirm the box is unchecked.
+
+The helper runs under your normal sign-in and needs no administrator access.
+It fills fields and selects the PDF. You verify the form and make the filing decision
+by clicking Check In.

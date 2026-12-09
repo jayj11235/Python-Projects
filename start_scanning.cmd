@@ -1,3 +1,3 @@
 @echo off
-python "%~dp0scanning_menu.py"
+python "%~dp0scripts\scanning_menu.py"
 if errorlevel 1 pause
