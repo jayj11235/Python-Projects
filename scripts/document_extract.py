@@ -193,9 +193,11 @@ SHIPPER_FIELDS = {
 }
 SHIPPER_HEADER_BOX = (5.46, 0.18, 8.10, 1.03)
 SHIPPER_ORDER_BOX = (0.21, 3.00, 1.13, 3.77)
+SHIPPER_PO_VALUE_BOX = (6.44, 0.67, 8.03, 0.91)
+SHIPPER_ORDER_VALUE_BOX = (0.23, 3.34, 0.95, 3.55)
 SHIPPER_LABELS = {
     "packslip_number": r"Pack[ 	]*slip(?:[ 	]+(?:Number|No\.?|#))?",
-    "customer_po": r"Cust(?:omer)?\.?[ 	]+P\.?O\.?",
+    "customer_po": r"Cust(?:omer)? *\.? *P *\.? *O\.?",
     "order_number": r"Order(?:[ 	]+(?:Number|No\.?|#))?",
 }
 CALL_FIELDS = {"call_no": "Call No"}
@@ -410,10 +412,12 @@ def extract_router(path):
 
 
 def extract_shipper(path):
-    regions = ((0, 0, 612, 792), letter_points(SHIPPER_HEADER_BOX), letter_points(SHIPPER_ORDER_BOX))
+    regions = ((0, 0, 612, 792), *(letter_points(box) for box in (
+        SHIPPER_HEADER_BOX, SHIPPER_ORDER_BOX, SHIPPER_PO_VALUE_BOX, SHIPPER_ORDER_VALUE_BOX,
+    )))
     with pdfium.PdfDocument(path) as document:
         texts, has_text = read_regions(document, 0, regions)
-    page_text, header_text, order_text = (
+    page_text, header_text, order_text, po_value, order_value = (
         "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
         for text in texts
     )
@@ -421,13 +425,25 @@ def extract_shipper(path):
     bare_label = re.compile("|".join(SHIPPER_LABELS.values()), flags=re.IGNORECASE)
     for field, label in SHIPPER_LABELS.items():
         box_text = order_text if field == "order_number" else header_text
-        inline = re.compile(rf"^(?>{label})(?: *: *| +)({IDENTIFIER.pattern})$",
+        ending = r"(?: *[✓✔|])?" if field == "customer_po" else ""
+        inline = re.compile(rf"^(?>{label})(?: *: *| +)({IDENTIFIER.pattern}){ending}$",
                             flags=re.IGNORECASE | re.MULTILINE)
-        matches = set(inline.findall(page_text))
-        matches.update(inline.findall(box_text))
+        matches = set(inline.findall(box_text))
         stacked = re.findall(rf"^{label} *:?\n({IDENTIFIER.pattern})$", box_text,
                              flags=re.IGNORECASE | re.MULTILINE)
         matches.update(value for value in stacked if not bare_label.fullmatch(value))
+        if field == "customer_po":
+            numeric_po = re.fullmatch(rf":? *([0-9]+){ending}", po_value)
+            if not matches and numeric_po:
+                matches.add(numeric_po[1])
+            if not matches:
+                matches.update(inline.findall(page_text))
+        else:
+            matches.update(inline.findall(page_text))
+        if field == "order_number":
+            matches = {value for value in matches if re.search(r"[0-9]", value)}
+            if IDENTIFIER.fullmatch(order_value) and re.search(r"[0-9]", order_value):
+                matches = {order_value}
         values[field] = next(iter(matches)) if len(matches) == 1 else ""
     notes = [] if has_text else ["Page 1 has no searchable text. Enter the values from the preview."]
     return values, notes
